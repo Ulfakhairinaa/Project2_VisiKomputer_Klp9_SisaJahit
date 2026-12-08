@@ -1,0 +1,92 @@
+{% extends 'base.html' %}
+{% block title %}Analisis kain — SisaJahit{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div class="eyebrow">ANALISIS KAIN</div>
+  <h1>Kenali kain yang tersisa.</h1>
+  <p>Ambil foto kain langsung dengan kamera atau pilih foto dari galeri.</p>
+</section>
+<form class="upload-card" method="post" enctype="multipart/form-data" id="analysisForm">
+  <div class="capture-actions">
+    <button class="btn" type="button" id="openCamera">📷 Buka Kamera</button>
+    <button class="btn btn-secondary" type="button" id="chooseGallery">▧ Pilih dari Galeri</button>
+  </div>
+  <input class="file-hidden" type="file" id="fabricImage" name="fabric_image" accept="image/*">
+  <div class="camera-panel" id="cameraPanel" hidden>
+    <video id="cameraVideo" autoplay playsinline muted></video>
+    <div class="camera-controls">
+      <button class="btn" type="button" id="takePhoto">Ambil Foto</button>
+      <button class="btn btn-secondary" type="button" id="closeCamera">Tutup Kamera</button>
+    </div>
+  </div>
+  <canvas id="photoCanvas" hidden></canvas>
+  <p class="selected-file" id="selectedFile">Belum ada foto yang dipilih.</p>
+  <div class="tip"><b>Tips foto</b><p>Letakkan kartu mainan Amazon/Funland di samping kain sebagai objek pembanding. Gunakan kartu yang sama dan ukur panjang serta lebarnya terlebih dahulu.</p><small>Catatan: versi ini belum menghitung ukuran fisik kain dari kartu secara otomatis.</small></div>
+  <button class="btn full" type="submit">Analisis foto</button>
+</form>
+{% if result %}
+<section class="result-card"><div class="eyebrow">HASIL ANALISIS #{{ result.id }}</div><h2>Warna dominan: {{ result.color }}</h2><div class="result-photo"><img src="{{ url_for('uploaded_file', filename=result.image) }}" alt="Foto kain"><div><span class="color-dot big" style="background:{{ result.hex }}"></span><b>{{ result.hex }}</b><small>Ukuran gambar: {{ result.width }} × {{ result.height }} piksel</small></div></div><h3>Ide produk</h3><div class="ideas">{% for name,desc in result.suggestions %}<article><b>{{ name }}</b><p>{{ desc }}</p></article>{% endfor %}</div><a class="text-link" href="{{ url_for('history') }}">Lihat riwayat analisis →</a></section>
+{% endif %}
+<script>
+(() => {
+  const input = document.getElementById('fabricImage');
+  const openBtn = document.getElementById('openCamera');
+  const galleryBtn = document.getElementById('chooseGallery');
+  const panel = document.getElementById('cameraPanel');
+  const video = document.getElementById('cameraVideo');
+  const canvas = document.getElementById('photoCanvas');
+  const selected = document.getElementById('selectedFile');
+  let stream = null;
+
+  function stopCamera() {
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    stream = null;
+    video.srcObject = null;
+    panel.hidden = true;
+  }
+
+  openBtn.addEventListener('click', async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alert('Kamera tidak tersedia di browser atau alamat ini. Coba localhost atau HTTPS, atau pilih foto dari galeri.');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      video.srcObject = stream;
+      panel.hidden = false;
+      await video.play();
+    } catch (err) {
+      alert('Kamera tidak dapat dibuka. Izinkan akses kamera pada browser atau pilih foto dari galeri.');
+    }
+  });
+
+  galleryBtn.addEventListener('click', () => input.click());
+  input.addEventListener('change', () => {
+    if (input.files && input.files[0]) selected.textContent = 'Foto dipilih: ' + input.files[0].name;
+  });
+  document.getElementById('closeCamera').addEventListener('click', stopCamera);
+  document.getElementById('takePhoto').addEventListener('click', () => {
+    if (!video.videoWidth) return;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(blob => {
+      if (!blob) { alert('Foto gagal diambil. Coba lagi.'); return; }
+      const file = new File([blob], 'foto-kain-' + Date.now() + '.jpg', { type: 'image/jpeg' });
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      selected.textContent = 'Foto kamera berhasil diambil.';
+      stopCamera();
+    }, 'image/jpeg', 0.92);
+  });
+  document.getElementById('analysisForm').addEventListener('submit', event => {
+    if (!input.files || !input.files.length) {
+      event.preventDefault();
+      alert('Ambil foto atau pilih gambar dari galeri terlebih dahulu.');
+    }
+  });
+  window.addEventListener('pagehide', stopCamera);
+})();
+</script>
+{% endblock %}
