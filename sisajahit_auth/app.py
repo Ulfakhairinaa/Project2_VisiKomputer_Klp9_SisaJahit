@@ -1,4 +1,7 @@
 import os, uuid
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.errors import UniqueViolation
 from functools import wraps
 from pathlib import Path
 from flask import Flask, render_template, request, redirect, url_for, session, flash, send_from_directory, abort
@@ -7,6 +10,7 @@ from werkzeug.utils import secure_filename
 from PIL import Image, ImageStat
 
 BASE_DIR = Path(__file__).resolve().parent
+DATABASE_URL = os.environ.get('DATABASE_URL')
 UPLOAD_DIR = BASE_DIR / 'static' / 'uploads'
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED = {'png', 'jpg', 'jpeg', 'webp'}
@@ -17,33 +21,48 @@ app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'change-this-secret-befo
 app.config['MAX_CONTENT_LENGTH'] = MAX_BYTES
 
 
+
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA foreign_keys = ON')
-    return conn
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL belum diatur.")
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row,
+        sslmode="require"
+    )
 
 
 def init_db():
     with db() as conn:
-        conn.execute('''CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )''')
-        conn.execute('''CREATE TABLE IF NOT EXISTS analyses (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            image_filename TEXT NOT NULL,
-            color_name TEXT NOT NULL,
-            color_hex TEXT NOT NULL,
-            image_width INTEGER NOT NULL,
-            image_height INTEGER NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-        )''')
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id BIGSERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS analyses (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id)
+                    ON DELETE CASCADE,
+                image_filename TEXT NOT NULL,
+                color_name TEXT NOT NULL,
+                color_hex TEXT NOT NULL,
+                image_width INTEGER NOT NULL,
+                image_height INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx
+            ON users (LOWER(email))
+        """)
+
 
 
 def login_required(fn):
@@ -91,10 +110,14 @@ def inject_user():
 
 def get_current_user():
     uid = session.get('user_id')
-    if not uid: return None
-    with db() as conn:
-        return conn.execute('SELECT id, name, email FROM users WHERE id=?', (uid,)).fetchone()
+    if not uid:
+        return None
 
+    with db() as conn:
+        return conn.execute(
+            'SELECT id, name, email FROM users WHERE id=%s',
+            (uid,)
+        ).fetchone()
 
 @app.route('/')
 def index():
@@ -108,6 +131,7 @@ def register():
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
         confirm = request.form.get('confirm_password', '')
+
         if not name or not email or not password:
             flash('Semua kolom wajib diisi.', 'error')
         elif len(password) < 8:
@@ -117,14 +141,21 @@ def register():
         else:
             try:
                 with db() as conn:
-                    cur = conn.execute('INSERT INTO users(name,email,password_hash) VALUES(?,?,?)',
-                                       (name, email, generate_password_hash(password)))
-                    uid = cur.lastrowid
-                session.clear(); session['user_id'] = uid
+                    cur = conn.execute(
+                        '''INSERT INTO users(name,email,password_hash)
+                           VALUES(%s,%s,%s) RETURNING id''',
+                        (name, email, generate_password_hash(password))
+                    )
+                    uid = cur.fetchone()['id']
+
+                session.clear()
+                session['user_id'] = uid
                 flash('Akun berhasil dibuat. Selamat datang di SisaJahit!', 'success')
                 return redirect(url_for('dashboard'))
-            except sqlite3.IntegrityError:
+
+            except UniqueViolation:
                 flash('Email tersebut sudah terdaftar. Silakan login.', 'error')
+
     return render_template('auth.html', mode='register')
 
 
@@ -133,14 +164,26 @@ def login():
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
+
         with db() as conn:
-            user = conn.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+            user = conn.execute(
+                'SELECT * FROM users WHERE LOWER(email)=LOWER(%s)',
+                (email,)
+            ).fetchone()
+
         if user and check_password_hash(user['password_hash'], password):
-            session.clear(); session['user_id'] = user['id']
+            session.clear()
+            session['user_id'] = user['id']
             flash('Berhasil login.', 'success')
+
             next_url = request.args.get('next', '')
-            return redirect(next_url if next_url.startswith('/') and not next_url.startswith('//') else url_for('dashboard'))
+            return redirect(
+                next_url if next_url.startswith('/') and not next_url.startswith('//')
+                else url_for('dashboard')
+            )
+
         flash('Email atau password tidak sesuai.', 'error')
+
     return render_template('auth.html', mode='login')
 
 
@@ -156,8 +199,12 @@ def logout():
 @login_required
 def dashboard():
     with db() as conn:
-        recent = conn.execute('SELECT * FROM analyses WHERE user_id=? ORDER BY id DESC LIMIT 3',
-                              (session['user_id'],)).fetchall()
+        recent = conn.execute(
+            '''SELECT * FROM analyses
+               WHERE user_id=%s ORDER BY id DESC LIMIT 3''',
+            (session['user_id'],)
+        ).fetchall()
+
     return render_template('dashboard.html', recent=recent)
 
 
@@ -165,37 +212,64 @@ def dashboard():
 @login_required
 def analysis():
     result = None
+
     if request.method == 'POST':
         file = request.files.get('fabric_image')
+
         if not file or not file.filename:
             flash('Pilih atau ambil foto kain terlebih dahulu.', 'error')
+
         elif not allowed_file(file.filename):
             flash('Format foto harus JPG, PNG, atau WEBP.', 'error')
+
         else:
             filename = secure_filename(file.filename)
             ext = filename.rsplit('.', 1)[1].lower()
             stored = f"{uuid.uuid4().hex}.{ext}"
             path = UPLOAD_DIR / stored
-            file.save(path)
+
             try:
+                file.save(path)
+
                 with Image.open(path) as img:
                     img = img.convert('RGB')
                     width, height = img.size
                     small = img.resize((100, 100))
-                    rgb = tuple(round(v) for v in ImageStat.Stat(small).mean)
+                    rgb = tuple(
+                        round(v) for v in ImageStat.Stat(small).mean
+                    )
+
                 label = color_label(rgb)
                 hex_color = '#%02X%02X%02X' % rgb
+
                 with db() as conn:
-                    cur = conn.execute('''INSERT INTO analyses
-                        (user_id,image_filename,color_name,color_hex,image_width,image_height)
-                        VALUES(?,?,?,?,?,?)''',
-                        (session['user_id'], stored, label, hex_color, width, height))
-                    analysis_id = cur.lastrowid
-                result = {'id': analysis_id, 'image': stored, 'color': label, 'hex': hex_color,
-                          'width': width, 'height': height, 'suggestions': suggestions(label)}
+                    cur = conn.execute(
+                        '''INSERT INTO analyses
+                           (user_id, image_filename, color_name, color_hex,
+                            image_width, image_height)
+                           VALUES(%s,%s,%s,%s,%s,%s)
+                           RETURNING id''',
+                        (
+                            session['user_id'], stored, label,
+                            hex_color, width, height
+                        )
+                    )
+                    analysis_id = cur.fetchone()['id']
+
+                result = {
+                    'id': analysis_id,
+                    'image': stored,
+                    'color': label,
+                    'hex': hex_color,
+                    'width': width,
+                    'height': height,
+                    'suggestions': suggestions(label)
+                }
+
             except Exception:
                 path.unlink(missing_ok=True)
-                flash('Foto tidak dapat dibaca. Coba gunakan foto JPG atau PNG.', 'error')
+                flash('Foto tidak dapat diproses atau analisis gagal. Coba lagi.', 'error')
+
     return render_template('analysis.html', result=result)
 
 
@@ -203,21 +277,29 @@ def analysis():
 @login_required
 def history():
     with db() as conn:
-        rows = conn.execute('SELECT * FROM analyses WHERE user_id=? ORDER BY id DESC',
-                            (session['user_id'],)).fetchall()
+        rows = conn.execute(
+            '''SELECT * FROM analyses
+               WHERE user_id=%s ORDER BY id DESC''',
+            (session['user_id'],)
+        ).fetchall()
+
     return render_template('history.html', rows=rows)
 
 
 @app.route('/uploads/<filename>')
 @login_required
 def uploaded_file(filename):
-    # Only serve an image if it belongs to the currently logged-in account.
     with db() as conn:
-        owned = conn.execute('SELECT 1 FROM analyses WHERE user_id=? AND image_filename=?',
-                             (session['user_id'], filename)).fetchone()
-    if not owned: abort(404)
-    return send_from_directory(UPLOAD_DIR, filename)
+        owned = conn.execute(
+            '''SELECT 1 FROM analyses
+               WHERE user_id=%s AND image_filename=%s''',
+            (session['user_id'], filename)
+        ).fetchone()
 
+    if not owned:
+        abort(404)
+
+    return send_from_directory(UPLOAD_DIR, filename)
 
 @app.errorhandler(413)
 def too_large(_):
