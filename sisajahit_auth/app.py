@@ -17,7 +17,7 @@ ALLOWED = {'png', 'jpg', 'jpeg', 'webp'}
 MAX_BYTES = 8 * 1024 * 1024
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'change-this-secret-before-deploying')
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY')
 app.config['MAX_CONTENT_LENGTH'] = MAX_BYTES
 
 
