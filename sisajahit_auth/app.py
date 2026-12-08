@@ -1,24 +1,30 @@
-import os, uuid
+import os, uuid, io
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.errors import UniqueViolation
 from functools import wraps
-from pathlib import Path
-from flask import Flask, render_template, request, redirect, url_for, session, flash, send_from_directory, abort
+from flask import Flask, render_template, request, redirect, url_for, session, flash, abort
 from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.utils import secure_filename
 from PIL import Image, ImageStat
+from supabase import create_client
 
-BASE_DIR = Path(__file__).resolve().parent
 DATABASE_URL = os.environ.get('DATABASE_URL')
-UPLOAD_DIR = BASE_DIR / 'static' / 'uploads'
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+SUPABASE_URL = os.environ.get('SUPABASE_URL')
+SUPABASE_SERVICE_KEY = os.environ.get('SUPABASE_SERVICE_KEY')
+BUCKET_NAME = 'fabric-uploads'
+
 ALLOWED = {'png', 'jpg', 'jpeg', 'webp'}
 MAX_BYTES = 8 * 1024 * 1024
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY')
 app.config['MAX_CONTENT_LENGTH'] = MAX_BYTES
+
+
+def storage_client():
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        raise RuntimeError("Konfigurasi Supabase belum lengkap.")
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 
 
@@ -223,15 +229,20 @@ def analysis():
             flash('Format foto harus JPG, PNG, atau WEBP.', 'error')
 
         else:
-            filename = secure_filename(file.filename)
-            ext = filename.rsplit('.', 1)[1].lower()
+            ext = file.filename.rsplit('.', 1)[1].lower()
             stored = f"{uuid.uuid4().hex}.{ext}"
-            path = UPLOAD_DIR / stored
+            uploaded = False
 
             try:
-                file.save(path)
+                image_data = file.read()
 
-                with Image.open(path) as img:
+                if not image_data:
+                    raise ValueError("File foto kosong.")
+
+                if len(image_data) > MAX_BYTES:
+                    raise ValueError("Ukuran foto melebihi batas.")
+
+                with Image.open(io.BytesIO(image_data)) as img:
                     img = img.convert('RGB')
                     width, height = img.size
                     small = img.resize((100, 100))
@@ -241,6 +252,17 @@ def analysis():
 
                 label = color_label(rgb)
                 hex_color = '#%02X%02X%02X' % rgb
+
+                client = storage_client()
+                client.storage.from_(BUCKET_NAME).upload(
+                    path=stored,
+                    file=image_data,
+                    file_options={
+                        "content-type": file.mimetype or "image/jpeg",
+                        "upsert": "false"
+                    }
+                )
+                uploaded = True
 
                 with db() as conn:
                     cur = conn.execute(
@@ -266,13 +288,17 @@ def analysis():
                     'suggestions': suggestions(label)
                 }
 
-            except Exception:
-                path.unlink(missing_ok=True)
+            except Exception as e:
+                if uploaded:
+                    try:
+                        storage_client().storage.from_(BUCKET_NAME).remove([stored])
+                    except Exception:
+                        pass
+
+                print("Analisis gagal:", str(e))
                 flash('Foto tidak dapat diproses atau analisis gagal. Coba lagi.', 'error')
 
     return render_template('analysis.html', result=result)
-
-
 @app.route('/riwayat')
 @login_required
 def history():
@@ -299,7 +325,20 @@ def uploaded_file(filename):
     if not owned:
         abort(404)
 
-    return send_from_directory(UPLOAD_DIR, filename)
+    try:
+        response = storage_client().storage.from_(BUCKET_NAME).create_signed_url(
+            filename, 3600
+        )
+
+        signed_url = response.get('signedURL') or response.get('signedUrl')
+
+        if not signed_url:
+            abort(404)
+
+        return redirect(signed_url)
+
+    except Exception:
+        abort(404)
 
 @app.errorhandler(413)
 def too_large(_):
