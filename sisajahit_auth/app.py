@@ -1,4 +1,4 @@
-import os, sqlite3, uuid
+import os, uuid
 from functools import wraps
 from pathlib import Path
 from flask import Flask, render_template, request, redirect, url_for, session, flash, send_from_directory, abort
@@ -7,7 +7,6 @@ from werkzeug.utils import secure_filename
 from PIL import Image, ImageStat
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / 'sisajahit.db'
 UPLOAD_DIR = BASE_DIR / 'static' / 'uploads'
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED = {'png', 'jpg', 'jpeg', 'webp'}
@@ -225,8 +224,6 @@ def too_large(_):
     flash('Ukuran foto maksimal 8 MB.', 'error')
     return redirect(url_for('analysis'))
 
-
-init_db()
 
 if __name__ == '__main__':
     app.run(debug=True)
